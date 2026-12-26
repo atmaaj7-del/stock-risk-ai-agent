@@ -3,362 +3,699 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+import plotly.express as px
 from plotly.subplots import make_subplots
 from datetime import datetime, timedelta
 import ta
+from scipy import stats
+import io
 
+# ==================== PAGE CONFIG ====================
 st.set_page_config(
-    page_title="Stock Risk AI Agent",
+    page_title="Stock Risk AI Agent v2",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# Custom CSS
+# ==================== CSS ====================
 st.markdown("""
 <style>
-    .main-header {
-        font-size: 2.5rem;
-        font-weight: 700;
-        color: #1E88E5;
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+    html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
+    .main-title {
+        font-size: 2.4rem; font-weight: 700; text-align: center;
+        background: linear-gradient(90deg, #1E88E5, #7C4DFF);
+        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+        margin-bottom: 0.2rem;
+    }
+    .sub-title { text-align: center; color: #64748b; margin-bottom: 1.5rem; font-size: 1.05rem; }
+    .metric-box {
+        background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+        border: 1px solid #334155; border-radius: 12px; padding: 1rem 1.2rem;
         text-align: center;
-        margin-bottom: 0.5rem;
     }
-    .sub-header {
-        text-align: center;
-        color: #666;
-        margin-bottom: 2rem;
+    .risk-low { color: #22c55e; font-weight: 700; }
+    .risk-med { color: #f59e0b; font-weight: 700; }
+    .risk-high { color: #ef4444; font-weight: 700; }
+    .stTabs [data-baseweb="tab-list"] { gap: 8px; }
+    .stTabs [data-baseweb="tab"] {
+        border-radius: 8px; padding: 8px 16px; background: #1e293b;
     }
-    .metric-card {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        padding: 1rem;
-        border-radius: 10px;
-        color: white;
+    div[data-testid="stMetricValue"] { font-size: 1.4rem; }
+    .insight-box {
+        background: #0f172a; border-left: 4px solid #3b82f6;
+        padding: 1rem 1.25rem; border-radius: 0 10px 10px 0; margin: 0.5rem 0;
     }
-    .risk-low { color: #4CAF50; font-weight: bold; }
-    .risk-medium { color: #FF9800; font-weight: bold; }
-    .risk-high { color: #F44336; font-weight: bold; }
 </style>
 """, unsafe_allow_html=True)
 
-def get_stock_data(ticker: str, period: str = "1y"):
-    """Fetch stock data from Yahoo Finance"""
+# ==================== HELPERS ====================
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_data(ticker: str, period: str):
     try:
-        stock = yf.Ticker(ticker)
-        df = stock.history(period=period)
-        info = stock.info
-        return df, info, stock
-    except Exception as e:
-        st.error(f"Gagal mengambil data: {e}")
+        t = yf.Ticker(ticker)
+        df = t.history(period=period, auto_adjust=True)
+        if df.empty:
+            return None, None, None
+        info = t.info or {}
+        return df, info, t
+    except Exception:
         return None, None, None
 
-def calculate_risk_metrics(df: pd.DataFrame, market_df: pd.DataFrame = None):
-    """Calculate comprehensive risk metrics"""
-    if df is None or len(df) < 20:
-        return {}
-    
-    returns = df['Close'].pct_change().dropna()
-    
-    # Volatility (annualized)
-    volatility = returns.std() * np.sqrt(252) * 100
-    
-    # Maximum Drawdown
-    cumulative = (1 + returns).cumprod()
-    running_max = cumulative.cummax()
-    drawdown = (cumulative - running_max) / running_max
-    max_drawdown = drawdown.min() * 100
-    
-    # Value at Risk (95%)
-    var_95 = np.percentile(returns, 5) * 100
-    
-    # Sharpe Ratio (assuming risk-free rate 5%)
-    excess_returns = returns - 0.05/252
-    sharpe = (excess_returns.mean() / returns.std()) * np.sqrt(252) if returns.std() > 0 else 0
-    
-    # Beta vs market (SPY)
-    beta = None
-    if market_df is not None and len(market_df) > 20:
-        market_returns = market_df['Close'].pct_change().dropna()
-        aligned = pd.concat([returns, market_returns], axis=1).dropna()
-        if len(aligned) > 20:
-            cov = aligned.iloc[:, 0].cov(aligned.iloc[:, 1])
-            var_market = aligned.iloc[:, 1].var()
-            beta = cov / var_market if var_market > 0 else None
-    
-    # Risk Score (0-100, higher = riskier)
-    risk_score = min(100, max(0, 
-        (volatility / 50 * 40) +  # Vol component
-        (abs(max_drawdown) / 50 * 30) +  # Drawdown component
-        (abs(var_95) / 5 * 20) +  # VaR component
-        (abs(beta - 1) * 10 if beta else 10)  # Beta deviation
-    ))
-    
-    return {
-        "volatility": round(volatility, 2),
-        "max_drawdown": round(max_drawdown, 2),
-        "var_95": round(var_95, 2),
-        "sharpe": round(sharpe, 2),
-        "beta": round(beta, 2) if beta else None,
-        "risk_score": round(risk_score, 1),
-        "avg_return_daily": round(returns.mean() * 100, 3),
-        "positive_days": round((returns > 0).sum() / len(returns) * 100, 1)
-    }
+def safe_get(d, key, default=None):
+    try:
+        v = d.get(key, default)
+        return v if v is not None else default
+    except Exception:
+        return default
 
-def add_technical_indicators(df: pd.DataFrame):
-    """Add technical indicators"""
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    df['SMA_20'] = ta.trend.sma_indicator(df['Close'], window=20)
-    df['SMA_50'] = ta.trend.sma_indicator(df['Close'], window=50)
-    df['RSI'] = ta.momentum.rsi(df['Close'], window=14)
-    df['MACD'] = ta.trend.macd_diff(df['Close'])
-    df['BB_upper'] = ta.volatility.bollinger_hband(df['Close'])
-    df['BB_lower'] = ta.volatility.bollinger_lband(df['Close'])
+    close = df["Close"]
+    high = df["High"]
+    low = df["Low"]
+    volume = df["Volume"]
+
+    # Trend
+    df["SMA_20"] = ta.trend.sma_indicator(close, 20)
+    df["SMA_50"] = ta.trend.sma_indicator(close, 50)
+    df["SMA_200"] = ta.trend.sma_indicator(close, 200)
+    df["EMA_12"] = ta.trend.ema_indicator(close, 12)
+    df["EMA_26"] = ta.trend.ema_indicator(close, 26)
+
+    # Momentum
+    df["RSI"] = ta.momentum.rsi(close, 14)
+    df["Stoch_K"] = ta.momentum.stoch(high, low, close, 14)
+    df["Stoch_D"] = ta.momentum.stoch_signal(high, low, close, 14)
+
+    # MACD
+    df["MACD"] = ta.trend.macd_diff(close)
+    df["MACD_signal"] = ta.trend.macd_signal(close)
+    df["MACD_hist"] = ta.trend.macd_diff(close)
+
+    # Volatility
+    df["BB_upper"] = ta.volatility.bollinger_hband(close)
+    df["BB_mid"] = ta.volatility.bollinger_mavg(close)
+    df["BB_lower"] = ta.volatility.bollinger_lband(close)
+    df["ATR"] = ta.volatility.average_true_range(high, low, close, 14)
+
+    # Volume
+    df["OBV"] = ta.volume.on_balance_volume(close, volume)
+
     return df
 
-def generate_insight(ticker, info, risk, df):
-    """Generate AI-style insight"""
-    insights = []
-    
-    price = df['Close'].iloc[-1]
-    change = ((df['Close'].iloc[-1] / df['Close'].iloc[-2]) - 1) * 100
-    
-    insights.append(f"**{ticker}** saat ini diperdagangkan di **${price:.2f}** ({change:+.2f}% hari ini).")
-    
-    # Risk level
-    score = risk.get('risk_score', 50)
-    if score < 30:
-        risk_level = "RENDAH"
-        risk_class = "risk-low"
-    elif score < 60:
-        risk_level = "SEDANG"
-        risk_class = "risk-medium"
-    else:
-        risk_level = "TINGGI"
-        risk_class = "risk-high"
-    
-    insights.append(f"Tingkat Risiko: <span class='{risk_class}'>{risk_level}</span> (Score: {score}/100)")
-    
-    # Volatility insight
-    vol = risk.get('volatility', 0)
-    if vol > 40:
-        insights.append(f"⚠️ Volatilitas tinggi ({vol}%). Harga bisa bergerak sangat cepat.")
-    elif vol < 20:
-        insights.append(f"✅ Volatilitas relatif rendah ({vol}%). Lebih stabil.")
-    else:
-        insights.append(f"Volatilitas sedang ({vol}%).")
-    
-    # Drawdown
-    dd = risk.get('max_drawdown', 0)
-    insights.append(f"Maximum Drawdown historis: **{dd}%**. Ini menunjukkan penurunan terbesar dari puncak.")
-    
-    # RSI
-    if 'RSI' in df.columns:
-        rsi = df['RSI'].iloc[-1]
-        if rsi > 70:
-            insights.append(f"RSI saat ini **{rsi:.1f}** → potensi overbought (hati-hati).")
-        elif rsi < 30:
-            insights.append(f"RSI saat ini **{rsi:.1f}** → potensi oversold (peluang rebound).")
-        else:
-            insights.append(f"RSI saat ini **{rsi:.1f}** → netral.")
-    
-    # Trend
-    if 'SMA_20' in df.columns and 'SMA_50' in df.columns:
-        if df['SMA_20'].iloc[-1] > df['SMA_50'].iloc[-1]:
-            insights.append("Tren jangka pendek **bullish** (SMA20 di atas SMA50).")
-        else:
-            insights.append("Tren jangka pendek **bearish** (SMA20 di bawah SMA50).")
-    
-    # Company info
-    if info:
-        name = info.get('longName') or info.get('shortName') or ticker
-        sector = info.get('sector', 'N/A')
-        insights.append(f"Perusahaan: **{name}** | Sektor: {sector}")
-    
-    insights.append("\n---\n*Ini adalah analisis otomatis berbasis data historis. Bukan rekomendasi beli/jual. Selalu lakukan riset sendiri.*")
-    
-    return "\n\n".join(insights)
+def calc_risk(df: pd.DataFrame, market_df: pd.DataFrame | None = None) -> dict:
+    if df is None or len(df) < 30:
+        return {}
 
-def plot_price_chart(df):
-    """Create interactive price chart"""
+    returns = df["Close"].pct_change().dropna()
+    if returns.empty:
+        return {}
+
+    # Core
+    vol = returns.std() * np.sqrt(252) * 100
+    cum = (1 + returns).cumprod()
+    running_max = cum.cummax()
+    dd = (cum - running_max) / running_max
+    max_dd = dd.min() * 100
+
+    # VaR & CVaR
+    var_95 = np.percentile(returns, 5) * 100
+    var_99 = np.percentile(returns, 1) * 100
+    cvar_95 = returns[returns <= np.percentile(returns, 5)].mean() * 100
+
+    # Ratios
+    rf_daily = 0.05 / 252
+    excess = returns - rf_daily
+    sharpe = (excess.mean() / returns.std()) * np.sqrt(252) if returns.std() > 0 else 0
+
+    downside = returns[returns < 0]
+    sortino = (excess.mean() / downside.std()) * np.sqrt(252) if len(downside) > 0 and downside.std() > 0 else 0
+
+    calmar = (returns.mean() * 252 * 100) / abs(max_dd) if max_dd != 0 else 0
+
+    # Beta / Alpha
+    beta = alpha = None
+    if market_df is not None and len(market_df) > 30:
+        mret = market_df["Close"].pct_change().dropna()
+        aligned = pd.concat([returns, mret], axis=1, join="inner").dropna()
+        if len(aligned) > 30:
+            cov = aligned.iloc[:, 0].cov(aligned.iloc[:, 1])
+            var_m = aligned.iloc[:, 1].var()
+            beta = cov / var_m if var_m > 0 else None
+            if beta is not None:
+                alpha = (returns.mean() - beta * mret.mean()) * 252 * 100
+
+    # Risk Score 0-100
+    score = 0
+    score += min(40, vol / 60 * 40)                    # vol
+    score += min(25, abs(max_dd) / 60 * 25)             # drawdown
+    score += min(20, abs(var_95) / 6 * 20)              # VaR
+    if beta is not None:
+        score += min(15, abs(beta - 1) * 15)
+    else:
+        score += 7
+    risk_score = round(min(100, max(0, score)), 1)
+
+    return {
+        "volatility": round(vol, 2),
+        "max_drawdown": round(max_dd, 2),
+        "var_95": round(var_95, 2),
+        "var_99": round(var_99, 2),
+        "cvar_95": round(cvar_95, 2),
+        "sharpe": round(sharpe, 2),
+        "sortino": round(sortino, 2),
+        "calmar": round(calmar, 2),
+        "beta": round(beta, 2) if beta is not None else None,
+        "alpha": round(alpha, 2) if alpha is not None else None,
+        "risk_score": risk_score,
+        "avg_daily_ret": round(returns.mean() * 100, 3),
+        "positive_days": round((returns > 0).mean() * 100, 1),
+        "skew": round(returns.skew(), 2),
+        "kurtosis": round(returns.kurtosis(), 2),
+        "underwater": dd,
+    }
+
+def technical_score(df: pd.DataFrame) -> tuple[int, list]:
+    """0-100 technical health score + signals"""
+    signals = []
+    score = 50
+    if df is None or len(df) < 50:
+        return 50, ["Data kurang"]
+
+    last = df.iloc[-1]
+    prev = df.iloc[-2]
+
+    # Trend
+    if last["SMA_20"] > last["SMA_50"] > last.get("SMA_200", last["SMA_50"]):
+        score += 15
+        signals.append("✅ Tren naik kuat (SMA 20 > 50 > 200)")
+    elif last["SMA_20"] < last["SMA_50"]:
+        score -= 12
+        signals.append("⚠️ Tren turun (SMA 20 < 50)")
+
+    # RSI
+    rsi = last["RSI"]
+    if 40 <= rsi <= 60:
+        score += 8
+        signals.append(f"RSI netral ({rsi:.1f})")
+    elif rsi > 70:
+        score -= 10
+        signals.append(f"🔴 Overbought RSI {rsi:.1f}")
+    elif rsi < 30:
+        score += 5
+        signals.append(f"🟢 Oversold RSI {rsi:.1f} (potensi rebound)")
+
+    # MACD
+    if last["MACD"] > 0 and last["MACD"] > prev["MACD"]:
+        score += 8
+        signals.append("MACD positif & menguat")
+    elif last["MACD"] < 0:
+        score -= 6
+        signals.append("MACD negatif")
+
+    # Bollinger
+    if last["Close"] > last["BB_upper"]:
+        score -= 5
+        signals.append("Harga di atas Bollinger atas")
+    elif last["Close"] < last["BB_lower"]:
+        score += 5
+        signals.append("Harga di bawah Bollinger bawah")
+
+    # Stochastic
+    if last["Stoch_K"] < 20:
+        signals.append("Stochastic oversold")
+        score += 4
+    elif last["Stoch_K"] > 80:
+        signals.append("Stochastic overbought")
+        score -= 4
+
+    return max(0, min(100, score)), signals
+
+def fundamental_score(info: dict) -> tuple[int, list]:
+    score = 50
+    notes = []
+    if not info:
+        return 50, ["Data fundamental terbatas"]
+
+    pe = safe_get(info, "trailingPE")
+    if pe:
+        if 0 < pe < 15:
+            score += 12
+            notes.append(f"PE menarik ({pe:.1f})")
+        elif pe > 40:
+            score -= 10
+            notes.append(f"PE tinggi ({pe:.1f})")
+
+    peg = safe_get(info, "pegRatio")
+    if peg and 0 < peg < 1.2:
+        score += 8
+        notes.append(f"PEG bagus ({peg:.2f})")
+
+    roe = safe_get(info, "returnOnEquity")
+    if roe:
+        if roe > 0.15:
+            score += 10
+            notes.append(f"ROE kuat ({roe*100:.1f}%)")
+        elif roe < 0:
+            score -= 12
+            notes.append("ROE negatif")
+
+    de = safe_get(info, "debtToEquity")
+    if de is not None:
+        if de < 50:
+            score += 6
+            notes.append("Debt/Equity rendah")
+        elif de > 150:
+            score -= 8
+            notes.append("Debt/Equity tinggi")
+
+    margin = safe_get(info, "profitMargins")
+    if margin and margin > 0.15:
+        score += 6
+        notes.append(f"Profit margin sehat ({margin*100:.1f}%)")
+
+    return max(0, min(100, score)), notes
+
+def overall_score(tech: int, fund: int, risk_score: float) -> int:
+    # Higher risk_score = worse → invert
+    risk_component = 100 - risk_score
+    return round(0.35 * tech + 0.30 * fund + 0.35 * risk_component)
+
+def risk_label(score: float) -> tuple[str, str]:
+    if score < 30:
+        return "RENDAH", "risk-low"
+    if score < 60:
+        return "SEDANG", "risk-med"
+    return "TINGGI", "risk-high"
+
+def generate_insight(ticker, info, risk, tech_score, tech_signals, fund_score, fund_notes, overall):
+    lines = []
+    name = safe_get(info, "longName") or safe_get(info, "shortName") or ticker
+    price = safe_get(info, "currentPrice") or safe_get(info, "regularMarketPrice")
+
+    lines.append(f"### 📌 Ringkasan {name} ({ticker})")
+    if price:
+        lines.append(f"Harga terakhir: **${price:,.2f}**")
+
+    rlabel, rclass = risk_label(risk.get("risk_score", 50))
+    lines.append(f"**Tingkat Risiko:** <span class='{rclass}'>{rlabel}</span> (Score {risk.get('risk_score', 'N/A')}/100)")
+    lines.append(f"**Skor Keseluruhan:** **{overall}/100** (Teknis {tech_score} • Fundamental {fund_score} • Risiko terbalik)")
+
+    lines.append("\n#### 🔍 Insight Utama")
+    lines.append(f"- Volatilitas annualized **{risk.get('volatility', 0)}%**")
+    lines.append(f"- Maximum Drawdown historis **{risk.get('max_drawdown', 0)}%**")
+    lines.append(f"- VaR 95% harian **{risk.get('var_95', 0)}%** | CVaR **{risk.get('cvar_95', 0)}%**")
+    if risk.get("beta") is not None:
+        lines.append(f"- Beta vs pasar: **{risk['beta']}** | Alpha: **{risk.get('alpha', 0)}%**")
+    lines.append(f"- Sharpe: **{risk.get('sharpe', 0)}** | Sortino: **{risk.get('sortino', 0)}** | Calmar: **{risk.get('calmar', 0)}**")
+
+    if tech_signals:
+        lines.append("\n#### 📊 Sinyal Teknis")
+        for s in tech_signals[:6]:
+            lines.append(f"- {s}")
+
+    if fund_notes:
+        lines.append("\n#### 🏦 Fundamental")
+        for n in fund_notes[:5]:
+            lines.append(f"- {n}")
+
+    lines.append("\n---")
+    lines.append("*Analisis otomatis berbasis data historis. Bukan rekomendasi investasi. Lakukan riset mandiri.*")
+    return "\n".join(lines)
+
+def plot_main_chart(df: pd.DataFrame, ticker: str):
     fig = make_subplots(
-        rows=3, cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.05,
-        row_heights=[0.6, 0.2, 0.2],
-        subplot_titles=("Harga & Moving Average", "Volume", "RSI")
+        rows=4, cols=1, shared_xaxes=True,
+        vertical_spacing=0.03,
+        row_heights=[0.45, 0.18, 0.18, 0.19],
+        subplot_titles=("Harga + MA + Bollinger", "Volume", "MACD", "RSI + Stochastic")
     )
-    
+
     # Candlestick
     fig.add_trace(go.Candlestick(
-        x=df.index,
-        open=df['Open'], high=df['High'],
-        low=df['Low'], close=df['Close'],
-        name="Price"
+        x=df.index, open=df["Open"], high=df["High"],
+        low=df["Low"], close=df["Close"], name="Price",
+        increasing_line_color="#22c55e", decreasing_line_color="#ef4444"
     ), row=1, col=1)
-    
-    # SMAs
-    if 'SMA_20' in df.columns:
-        fig.add_trace(go.Scatter(x=df.index, y=df['SMA_20'], name="SMA 20", line=dict(color='orange', width=1)), row=1, col=1)
-    if 'SMA_50' in df.columns:
-        fig.add_trace(go.Scatter(x=df.index, y=df['SMA_50'], name="SMA 50", line=dict(color='blue', width=1)), row=1, col=1)
-    
-    # Bollinger
-    if 'BB_upper' in df.columns:
-        fig.add_trace(go.Scatter(x=df.index, y=df['BB_upper'], name="BB Upper", line=dict(color='gray', width=1, dash='dash')), row=1, col=1)
-        fig.add_trace(go.Scatter(x=df.index, y=df['BB_lower'], name="BB Lower", line=dict(color='gray', width=1, dash='dash'), fill='tonexty', fillcolor='rgba(128,128,128,0.1)'), row=1, col=1)
-    
+
+    for col, color, name in [
+        ("SMA_20", "#f59e0b", "SMA 20"),
+        ("SMA_50", "#3b82f6", "SMA 50"),
+        ("SMA_200", "#a855f7", "SMA 200"),
+    ]:
+        if col in df.columns:
+            fig.add_trace(go.Scatter(x=df.index, y=df[col], name=name,
+                                    line=dict(color=color, width=1.2)), row=1, col=1)
+
+    if "BB_upper" in df.columns:
+        fig.add_trace(go.Scatter(x=df.index, y=df["BB_upper"], name="BB Upper",
+                                 line=dict(color="#94a3b8", width=1, dash="dot")), row=1, col=1)
+        fig.add_trace(go.Scatter(x=df.index, y=df["BB_lower"], name="BB Lower",
+                                 line=dict(color="#94a3b8", width=1, dash="dot"),
+                                 fill="tonexty", fillcolor="rgba(148,163,184,0.08)"), row=1, col=1)
+
     # Volume
-    colors = ['red' if df['Close'].iloc[i] < df['Open'].iloc[i] else 'green' for i in range(len(df))]
-    fig.add_trace(go.Bar(x=df.index, y=df['Volume'], name="Volume", marker_color=colors), row=2, col=1)
-    
-    # RSI
-    if 'RSI' in df.columns:
-        fig.add_trace(go.Scatter(x=df.index, y=df['RSI'], name="RSI", line=dict(color='purple')), row=3, col=1)
-        fig.add_hline(y=70, line_dash="dash", line_color="red", row=3, col=1)
-        fig.add_hline(y=30, line_dash="dash", line_color="green", row=3, col=1)
-    
+    colors = ["#ef4444" if c < o else "#22c55e" for c, o in zip(df["Close"], df["Open"])]
+    fig.add_trace(go.Bar(x=df.index, y=df["Volume"], name="Volume",
+                         marker_color=colors, opacity=0.7), row=2, col=1)
+
+    # MACD
+    if "MACD" in df.columns:
+        fig.add_trace(go.Scatter(x=df.index, y=df["MACD"], name="MACD",
+                                 line=dict(color="#3b82f6", width=1.5)), row=3, col=1)
+        fig.add_trace(go.Scatter(x=df.index, y=df["MACD_signal"], name="Signal",
+                                 line=dict(color="#f59e0b", width=1)), row=3, col=1)
+        colors_macd = ["#22c55e" if v >= 0 else "#ef4444" for v in df["MACD_hist"]]
+        fig.add_trace(go.Bar(x=df.index, y=df["MACD_hist"], name="Hist",
+                             marker_color=colors_macd, opacity=0.6), row=3, col=1)
+
+    # RSI + Stoch
+    if "RSI" in df.columns:
+        fig.add_trace(go.Scatter(x=df.index, y=df["RSI"], name="RSI",
+                                 line=dict(color="#a855f7", width=1.5)), row=4, col=1)
+        fig.add_hline(y=70, line_dash="dash", line_color="#ef4444", row=4, col=1)
+        fig.add_hline(y=30, line_dash="dash", line_color="#22c55e", row=4, col=1)
+    if "Stoch_K" in df.columns:
+        fig.add_trace(go.Scatter(x=df.index, y=df["Stoch_K"], name="Stoch %K",
+                                 line=dict(color="#06b6d4", width=1)), row=4, col=1)
+
     fig.update_layout(
-        height=700,
+        height=820, template="plotly_dark",
         xaxis_rangeslider_visible=False,
-        template="plotly_white",
         showlegend=True,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02)
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        margin=dict(l=40, r=20, t=40, b=20),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
     )
-    fig.update_yaxes(title_text="Harga", row=1, col=1)
-    fig.update_yaxes(title_text="Volume", row=2, col=1)
-    fig.update_yaxes(title_text="RSI", row=3, col=1, range=[0, 100])
-    
+    fig.update_yaxes(gridcolor="#1e293b")
+    fig.update_xaxes(gridcolor="#1e293b")
     return fig
 
-# ==================== UI ====================
-st.markdown('<div class="main-header">📈 Stock Risk AI Agent</div>', unsafe_allow_html=True)
-st.markdown('<div class="sub-header">Analisis Saham + Penilaian Risiko Otomatis</div>', unsafe_allow_html=True)
+def plot_underwater(dd: pd.Series):
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=dd.index, y=dd * 100, fill="tozeroy",
+        line=dict(color="#ef4444", width=1.5),
+        fillcolor="rgba(239,68,68,0.25)", name="Drawdown %"
+    ))
+    fig.update_layout(
+        title="Underwater Chart (Drawdown)",
+        height=280, template="plotly_dark",
+        margin=dict(l=40, r=20, t=40, b=20),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        yaxis_title="Drawdown %"
+    )
+    return fig
 
-# Sidebar
+def plot_returns_dist(returns: pd.Series):
+    fig = go.Figure()
+    fig.add_trace(go.Histogram(x=returns * 100, nbinsx=50, name="Daily Return %",
+                               marker_color="#3b82f6", opacity=0.8))
+    fig.add_vline(x=0, line_dash="dash", line_color="#94a3b8")
+    fig.update_layout(
+        title="Distribusi Return Harian", height=280,
+        template="plotly_dark", margin=dict(l=40, r=20, t=40, b=20),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        xaxis_title="Return %", yaxis_title="Frekuensi"
+    )
+    return fig
+
+# ==================== SIDEBAR ====================
 with st.sidebar:
-    st.header("⚙️ Pengaturan")
-    ticker = st.text_input("Kode Saham (Ticker)", value="AAPL", help="Contoh: AAPL, TSLA, BBCA.JK, GOTO.JK").upper().strip()
-    period = st.selectbox("Periode Data", ["1mo", "3mo", "6mo", "1y", "2y", "5y"], index=3)
-    analyze_btn = st.button("🔍 Analisis Sekarang", type="primary", use_container_width=True)
-    
-    st.markdown("---")
-    st.markdown("### Contoh Ticker")
-    st.code("AAPL, MSFT, GOOGL\nTSLA, NVDA, AMZN\nBBCA.JK, BBRI.JK\nGOTO.JK, TLKM.JK")
-    st.markdown("---")
-    st.caption("Data dari Yahoo Finance. Bukan saran investasi.")
+    st.markdown("## ⚙️ Pengaturan")
+    mode = st.radio("Mode", ["Single Ticker", "Multi Ticker (Bandingkan)"], horizontal=True)
 
-if analyze_btn and ticker:
-    with st.spinner(f"Sedang menganalisis {ticker}..."):
-        df, info, stock = get_stock_data(ticker, period)
-        
-        if df is not None and not df.empty:
-            # Market data for beta
-            market_df, _, _ = get_stock_data("SPY", period)
-            
-            df = add_technical_indicators(df)
-            risk = calculate_risk_metrics(df, market_df)
-            
-            # Header metrics
-            col1, col2, col3, col4, col5 = st.columns(5)
-            current_price = df['Close'].iloc[-1]
-            prev_close = df['Close'].iloc[-2] if len(df) > 1 else current_price
-            change_pct = ((current_price / prev_close) - 1) * 100
-            
-            col1.metric("Harga Saat Ini", f"${current_price:.2f}", f"{change_pct:+.2f}%")
-            col2.metric("Volatilitas (Ann.)", f"{risk.get('volatility', 0)}%")
-            col3.metric("Max Drawdown", f"{risk.get('max_drawdown', 0)}%")
-            col4.metric("VaR 95%", f"{risk.get('var_95', 0)}%")
-            col5.metric("Risk Score", f"{risk.get('risk_score', 0)}/100")
-            
-            # Risk level banner
-            score = risk.get('risk_score', 50)
-            if score < 30:
-                st.success(f"✅ Tingkat Risiko: **RENDAH** ({score}/100)")
-            elif score < 60:
-                st.warning(f"⚠️ Tingkat Risiko: **SEDANG** ({score}/100)")
-            else:
-                st.error(f"🚨 Tingkat Risiko: **TINGGI** ({score}/100)")
-            
-            # Tabs
-            tab1, tab2, tab3, tab4 = st.tabs(["📊 Chart", "⚠️ Analisis Risiko", "🧠 Insight AI", "📋 Detail Data"])
-            
-            with tab1:
-                st.plotly_chart(plot_price_chart(df), use_container_width=True)
-            
-            with tab2:
-                st.subheader("Metrik Risiko Detail")
-                rcol1, rcol2, rcol3 = st.columns(3)
-                
-                with rcol1:
-                    st.metric("Volatilitas Annualized", f"{risk.get('volatility', 0)}%")
-                    st.caption("Standar deviasi return harian × √252")
-                    st.metric("Sharpe Ratio", f"{risk.get('sharpe', 0)}")
-                    st.caption("Return excess / volatilitas (rf=5%)")
-                
-                with rcol2:
-                    st.metric("Maximum Drawdown", f"{risk.get('max_drawdown', 0)}%")
-                    st.caption("Penurunan terbesar dari peak ke trough")
-                    st.metric("VaR 95% (harian)", f"{risk.get('var_95', 0)}%")
-                    st.caption("Kerugian maksimal yang diharapkan di 5% kasus terburuk")
-                
-                with rcol3:
-                    beta_val = risk.get('beta')
-                    st.metric("Beta vs S&P 500", f"{beta_val}" if beta_val else "N/A")
-                    st.caption("Sensitivitas terhadap pasar (1.0 = sama dengan pasar)")
-                    st.metric("% Hari Positif", f"{risk.get('positive_days', 0)}%")
-                    st.caption("Proporsi hari dengan return positif")
-                
-                st.markdown("---")
-                st.subheader("Interpretasi Risiko")
-                st.markdown(f"""
-                - **Volatilitas < 20%**: Relatif stabil  
-                - **Volatilitas 20–40%**: Normal untuk saham growth  
-                - **Volatilitas > 40%**: Tinggi / spekulatif  
-                - **Max Drawdown > -30%**: Perlu manajemen posisi ketat  
-                - **Beta > 1.3**: Lebih volatile dari pasar  
-                - **Risk Score > 70**: Pertimbangkan size posisi lebih kecil  
-                """)
-            
-            with tab3:
-                st.subheader("Ringkasan & Insight")
-                insight_text = generate_insight(ticker, info, risk, df)
-                st.markdown(insight_text, unsafe_allow_html=True)
-            
-            with tab4:
-                st.subheader("Data Historis (20 baris terakhir)")
-                st.dataframe(
-                    df[['Open', 'High', 'Low', 'Close', 'Volume', 'SMA_20', 'SMA_50', 'RSI']].tail(20).style.format({
-                        'Open': '{:.2f}', 'High': '{:.2f}', 'Low': '{:.2f}', 'Close': '{:.2f}',
-                        'SMA_20': '{:.2f}', 'SMA_50': '{:.2f}', 'RSI': '{:.1f}'
-                    }),
-                    use_container_width=True
-                )
-                
-                if info:
-                    with st.expander("Info Perusahaan"):
-                        st.json({
-                            "Name": info.get('longName'),
-                            "Sector": info.get('sector'),
-                            "Industry": info.get('industry'),
-                            "Market Cap": info.get('marketCap'),
-                            "PE Ratio": info.get('trailingPE'),
-                            "Dividend Yield": info.get('dividendYield'),
-                            "52 Week High": info.get('fiftyTwoWeekHigh'),
-                            "52 Week Low": info.get('fiftyTwoWeekLow'),
-                        })
-        else:
-            st.error(f"Tidak bisa menemukan data untuk ticker **{ticker}**. Coba cek ejaan atau gunakan format yang benar (contoh: BBCA.JK untuk saham Indonesia).")
-else:
-    st.info("👈 Masukkan kode saham di sidebar lalu klik **Analisis Sekarang**")
+    if mode == "Single Ticker":
+        ticker_input = st.text_input("Ticker", value="AAPL",
+                                    help="Contoh: AAPL, TSLA, BBCA.JK, GOTO.JK").upper().strip()
+        tickers = [ticker_input] if ticker_input else []
+    else:
+        multi = st.text_area("Ticker (pisahkan koma, max 5)",
+                             value="AAPL, MSFT, NVDA, TSLA, GOOGL",
+                             height=80)
+        tickers = [t.strip().upper() for t in multi.split(",") if t.strip()][:5]
+
+    period = st.selectbox("Periode", ["1mo", "3mo", "6mo", "1y", "2y", "5y", "max"], index=3)
+    benchmark = st.selectbox("Benchmark untuk Beta", ["SPY", "^GSPC", "QQQ", "IHSG.JK", "Tidak ada"], index=0)
+
+    st.markdown("---")
+    analyze = st.button("🚀 Analisis Sekarang", type="primary", use_container_width=True)
+
+    st.markdown("---")
+    st.caption("**Contoh Ticker Indonesia**")
+    st.code("BBCA.JK  BBRI.JK\nTLKM.JK  ASII.JK\nGOTO.JK  BMRI.JK")
+    st.caption("Data: Yahoo Finance • Bukan saran investasi")
+
+# ==================== MAIN ====================
+st.markdown('<div class="main-title">📈 Stock Risk AI Agent</div>', unsafe_allow_html=True)
+st.markdown('<div class="sub-title">Analisis Teknis • Fundamental • Risiko — Versi 2.0</div>', unsafe_allow_html=True)
+
+if not analyze or not tickers:
+    st.info("👈 Masukkan ticker di sidebar lalu klik **Analisis Sekarang**")
     st.markdown("""
-    ### Cara Pakai
-    1. Masukkan ticker saham (contoh: `AAPL`, `TSLA`, `BBCA.JK`)
-    2. Pilih periode data
-    3. Klik **Analisis Sekarang**
-    4. Lihat chart, metrik risiko, dan insight otomatis
-    
-    ### Yang Dianalisis
-    - Harga & volume real-time
-    - Indikator teknikal (SMA, RSI, MACD, Bollinger)
-    - **Risiko**: Volatilitas, Max Drawdown, VaR, Beta, Risk Score
+    ### Yang bisa kamu dapatkan
+    | Modul | Isi |
+    |-------|-----|
+    | **Chart** | Candlestick + SMA/EMA + Bollinger + Volume + MACD + RSI + Stochastic |
+    | **Risiko** | Volatilitas, Max DD, VaR 95/99, CVaR, Beta, Alpha, Sharpe, Sortino, Calmar, Risk Score |
+    | **Fundamental** | PE, PEG, ROE, Debt/Equity, Margin, Dividend, 52w range |
+    | **Skor** | Technical Score + Fundamental Score + Overall Score |
+    | **Multi** | Bandingkan hingga 5 ticker + correlation |
     """)
+    st.stop()
+
+# ---- Fetch benchmark ----
+market_df = None
+if benchmark != "Tidak ada":
+    market_df, _, _ = fetch_data(benchmark, period)
+
+# ---- Process each ticker ----
+results = {}
+progress = st.progress(0, text="Mengambil data...")
+
+for i, tk in enumerate(tickers):
+    progress.progress((i) / len(tickers), text=f"Memproses {tk}...")
+    df, info, _ = fetch_data(tk, period)
+    if df is None or df.empty:
+        st.warning(f"⚠️ Tidak ada data untuk **{tk}**")
+        continue
+    df = add_indicators(df)
+    risk = calc_risk(df, market_df)
+    t_score, t_signals = technical_score(df)
+    f_score, f_notes = fundamental_score(info)
+    overall = overall_score(t_score, f_score, risk.get("risk_score", 50))
+    results[tk] = {
+        "df": df, "info": info, "risk": risk,
+        "tech_score": t_score, "tech_signals": t_signals,
+        "fund_score": f_score, "fund_notes": f_notes,
+        "overall": overall
+    }
+progress.progress(1.0, text="Selesai!")
+progress.empty()
+
+if not results:
+    st.error("Tidak ada data valid. Coba ticker lain.")
+    st.stop()
+
+# ==================== MULTI MODE SUMMARY ====================
+if len(results) > 1:
+    st.subheader("📊 Perbandingan Multi-Ticker")
+    rows = []
+    for tk, r in results.items():
+        rows.append({
+            "Ticker": tk,
+            "Overall": r["overall"],
+            "Tech": r["tech_score"],
+            "Fund": r["fund_score"],
+            "Risk Score": r["risk"].get("risk_score", "-"),
+            "Vol %": r["risk"].get("volatility", "-"),
+            "Max DD %": r["risk"].get("max_drawdown", "-"),
+            "Sharpe": r["risk"].get("sharpe", "-"),
+            "Beta": r["risk"].get("beta", "-"),
+        })
+    cmp_df = pd.DataFrame(rows).sort_values("Overall", ascending=False)
+    st.dataframe(cmp_df, use_container_width=True, hide_index=True)
+
+    # Correlation
+    rets = {}
+    for tk, r in results.items():
+        rets[tk] = r["df"]["Close"].pct_change()
+    corr = pd.DataFrame(rets).corr()
+    fig_corr = px.imshow(corr, text_auto=".2f", color_continuous_scale="RdBu_r",
+                         zmin=-1, zmax=1, title="Korelasi Return")
+    fig_corr.update_layout(height=360, template="plotly_dark",
+                           paper_bgcolor="rgba(0,0,0,0)")
+    st.plotly_chart(fig_corr, use_container_width=True)
+
+# ==================== SINGLE / DETAIL TABS ====================
+selected = st.selectbox("Pilih ticker untuk detail", list(results.keys()),
+                        index=0) if len(results) > 1 else list(results.keys())[0]
+
+r = results[selected]
+df = r["df"]
+info = r["info"]
+risk = r["risk"]
+
+# Header metrics
+price = df["Close"].iloc[-1]
+prev = df["Close"].iloc[-2] if len(df) > 1 else price
+chg = (price / prev - 1) * 100
+
+c1, c2, c3, c4, c5, c6 = st.columns(6)
+c1.metric("Harga", f"${price:,.2f}", f"{chg:+.2f}%")
+c2.metric("Risk Score", f"{risk.get('risk_score', 0)}")
+c3.metric("Volatilitas", f"{risk.get('volatility', 0)}%")
+c4.metric("Max DD", f"{risk.get('max_drawdown', 0)}%")
+c5.metric("Sharpe", f"{risk.get('sharpe', 0)}")
+c6.metric("Overall Score", f"{r['overall']}/100")
+
+# Risk banner
+label, cls = risk_label(risk.get("risk_score", 50))
+if risk.get("risk_score", 50) < 30:
+    st.success(f"✅ Tingkat Risiko **{label}** — cocok untuk profil konservatif (dengan catatan)")
+elif risk.get("risk_score", 50) < 60:
+    st.warning(f"⚠️ Tingkat Risiko **{label}** — perhatikan position sizing")
+else:
+    st.error(f"🚨 Tingkat Risiko **{label}** — volatil / spekulatif, size kecil")
+
+# Tabs
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    "📊 Chart", "⚠️ Risiko Detail", "🧠 Insight AI",
+    "🏦 Fundamental", "📋 Data & Export", "ℹ️ Info"
+])
+
+with tab1:
+    st.plotly_chart(plot_main_chart(df, selected), use_container_width=True)
+
+with tab2:
+    st.subheader("Metrik Risiko Lengkap")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Volatilitas Ann.", f"{risk.get('volatility', 0)}%")
+    m2.metric("Max Drawdown", f"{risk.get('max_drawdown', 0)}%")
+    m3.metric("VaR 95%", f"{risk.get('var_95', 0)}%")
+    m4.metric("VaR 99%", f"{risk.get('var_99', 0)}%")
+
+    m5, m6, m7, m8 = st.columns(4)
+    m5.metric("CVaR 95%", f"{risk.get('cvar_95', 0)}%")
+    m6.metric("Sharpe", f"{risk.get('sharpe', 0)}")
+    m7.metric("Sortino", f"{risk.get('sortino', 0)}")
+    m8.metric("Calmar", f"{risk.get('calmar', 0)}")
+
+    m9, m10, m11, m12 = st.columns(4)
+    m9.metric("Beta", f"{risk.get('beta')}" if risk.get("beta") is not None else "N/A")
+    m10.metric("Alpha %", f"{risk.get('alpha')}" if risk.get("alpha") is not None else "N/A")
+    m11.metric("% Hari +", f"{risk.get('positive_days', 0)}%")
+    m12.metric("Skewness", f"{risk.get('skew', 0)}")
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        if "underwater" in risk:
+            st.plotly_chart(plot_underwater(risk["underwater"]), use_container_width=True)
+    with col_b:
+        rets = df["Close"].pct_change().dropna()
+        st.plotly_chart(plot_returns_dist(rets), use_container_width=True)
+
+    with st.expander("📖 Cara membaca metrik ini"):
+        st.markdown("""
+        - **Volatilitas < 20%** → relatif stabil  
+        - **20–40%** → normal growth stock  
+        - **> 40%** → tinggi / spekulatif  
+        - **Max DD > -35%** → butuh manajemen risiko ketat  
+        - **VaR 95%** = kerugian yang diharapkan tidak dilampaui 95% waktu  
+        - **CVaR** = rata-rata kerugian di luar VaR (lebih konservatif)  
+        - **Sharpe > 1** bagus, **> 2** sangat bagus  
+        - **Sortino** fokus hanya downside  
+        - **Beta > 1.3** lebih volatile dari pasar  
+        - **Risk Score > 70** → kurangi ukuran posisi  
+        """)
+
+with tab3:
+    insight = generate_insight(
+        selected, info, risk,
+        r["tech_score"], r["tech_signals"],
+        r["fund_score"], r["fund_notes"],
+        r["overall"]
+    )
+    st.markdown(f'<div class="insight-box">{insight}</div>', unsafe_allow_html=True)
+
+    st.subheader("Skor Komponen")
+    sc1, sc2, sc3 = st.columns(3)
+    sc1.metric("Technical Score", f"{r['tech_score']}/100")
+    sc2.metric("Fundamental Score", f"{r['fund_score']}/100")
+    sc3.metric("Overall Score", f"{r['overall']}/100")
+
+with tab4:
+    st.subheader("Data Fundamental")
+    if not info:
+        st.warning("Data fundamental tidak tersedia untuk ticker ini.")
+    else:
+        f1, f2, f3 = st.columns(3)
+        with f1:
+            st.markdown("**Valuasi**")
+            st.write(f"Market Cap: {safe_get(info, 'marketCap', 'N/A'):,}" if isinstance(safe_get(info, 'marketCap'), (int, float)) else "Market Cap: N/A")
+            st.write(f"PE (Trailing): {safe_get(info, 'trailingPE', 'N/A')}")
+            st.write(f"PE (Forward): {safe_get(info, 'forwardPE', 'N/A')}")
+            st.write(f"PEG: {safe_get(info, 'pegRatio', 'N/A')}")
+            st.write(f"Price/Book: {safe_get(info, 'priceToBook', 'N/A')}")
+        with f2:
+            st.markdown("**Profitabilitas & Growth**")
+            st.write(f"EPS: {safe_get(info, 'trailingEps', 'N/A')}")
+            st.write(f"Profit Margin: {safe_get(info, 'profitMargins', 'N/A')}")
+            st.write(f"ROE: {safe_get(info, 'returnOnEquity', 'N/A')}")
+            st.write(f"Revenue Growth: {safe_get(info, 'revenueGrowth', 'N/A')}")
+            st.write(f"Earnings Growth: {safe_get(info, 'earningsGrowth', 'N/A')}")
+        with f3:
+            st.markdown("**Lainnya**")
+            st.write(f"Debt/Equity: {safe_get(info, 'debtToEquity', 'N/A')}")
+            st.write(f"Dividend Yield: {safe_get(info, 'dividendYield', 'N/A')}")
+            st.write(f"52w High: {safe_get(info, 'fiftyTwoWeekHigh', 'N/A')}")
+            st.write(f"52w Low: {safe_get(info, 'fiftyTwoWeekLow', 'N/A')}")
+            st.write(f"Sektor: {safe_get(info, 'sector', 'N/A')}")
+            st.write(f"Industri: {safe_get(info, 'industry', 'N/A')}")
+
+        # Distance from 52w
+        high52 = safe_get(info, "fiftyTwoWeekHigh")
+        low52 = safe_get(info, "fiftyTwoWeekLow")
+        if high52 and low52 and price:
+            from_high = (price / high52 - 1) * 100
+            from_low = (price / low52 - 1) * 100
+            st.markdown(f"**Jarak dari 52w High:** {from_high:+.1f}%  |  **dari 52w Low:** {from_low:+.1f}%")
+
+with tab5:
+    st.subheader("Data Historis")
+    show_cols = ["Open", "High", "Low", "Close", "Volume", "SMA_20", "SMA_50", "RSI", "MACD", "ATR"]
+    show_cols = [c for c in show_cols if c in df.columns]
+    st.dataframe(
+        df[show_cols].tail(30).style.format({
+            "Open": "{:.2f}", "High": "{:.2f}", "Low": "{:.2f}", "Close": "{:.2f}",
+            "SMA_20": "{:.2f}", "SMA_50": "{:.2f}", "RSI": "{:.1f}",
+            "MACD": "{:.3f}", "ATR": "{:.2f}"
+        }),
+        use_container_width=True
+    )
+
+    # Export
+    csv = df.to_csv().encode("utf-8")
+    st.download_button(
+        "⬇️ Download CSV", data=csv,
+        file_name=f"{selected}_{period}_data.csv",
+        mime="text/csv", use_container_width=True
+    )
+
+with tab6:
+    st.markdown(f"""
+    **Ticker:** `{selected}`  
+    **Nama:** {safe_get(info, 'longName', '-')}  
+    **Exchange:** {safe_get(info, 'exchange', '-')}  
+    **Currency:** {safe_get(info, 'currency', '-')}  
+    **Website:** {safe_get(info, 'website', '-')}  
+
+    **Ringkasan bisnis:**  
+    {safe_get(info, 'longBusinessSummary', 'Tidak tersedia')[:800]}...
+    """)
+
+st.markdown("---")
+st.caption("Stock Risk AI Agent v2.0 • Data Yahoo Finance • Bukan saran investasi • Gunakan dengan bijak")

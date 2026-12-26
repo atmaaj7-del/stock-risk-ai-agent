@@ -5,10 +5,8 @@ import numpy as np
 import plotly.graph_objects as go
 import plotly.express as px
 from plotly.subplots import make_subplots
-from datetime import datetime, timedelta
 import ta
-from scipy import stats
-import io
+from typing import Optional, Tuple, List, Dict, Any
 
 # ==================== PAGE CONFIG ====================
 st.set_page_config(
@@ -30,11 +28,6 @@ st.markdown("""
         margin-bottom: 0.2rem;
     }
     .sub-title { text-align: center; color: #64748b; margin-bottom: 1.5rem; font-size: 1.05rem; }
-    .metric-box {
-        background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
-        border: 1px solid #334155; border-radius: 12px; padding: 1rem 1.2rem;
-        text-align: center;
-    }
     .risk-low { color: #22c55e; font-weight: 700; }
     .risk-med { color: #f59e0b; font-weight: 700; }
     .risk-high { color: #ef4444; font-weight: 700; }
@@ -52,18 +45,44 @@ st.markdown("""
 
 # ==================== HELPERS ====================
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_data(ticker: str, period: str):
+def fetch_data(ticker: str, period: str) -> Tuple[Optional[pd.DataFrame], Dict[str, Any]]:
+    """Fetch OHLCV + info. Never return yfinance Ticker (not picklable)."""
     try:
         t = yf.Ticker(ticker)
         df = t.history(period=period, auto_adjust=True)
-        if df.empty:
-            return None, None, None
-        info = t.info or {}
-        return df, info, t
+        if df is None or df.empty:
+            return None, {}
+        # info can be heavy / sometimes messy — keep only useful keys
+        raw_info = {}
+        try:
+            raw_info = t.info or {}
+        except Exception:
+            raw_info = {}
+        # Keep only serializable simple values
+        safe_keys = [
+            "longName", "shortName", "symbol", "exchange", "currency", "sector", "industry",
+            "website", "longBusinessSummary",
+            "currentPrice", "regularMarketPrice", "previousClose",
+            "marketCap", "trailingPE", "forwardPE", "pegRatio", "priceToBook",
+            "trailingEps", "profitMargins", "returnOnEquity", "revenueGrowth", "earningsGrowth",
+            "debtToEquity", "dividendYield",
+            "fiftyTwoWeekHigh", "fiftyTwoWeekLow",
+        ]
+        info = {}
+        for k in safe_keys:
+            v = raw_info.get(k)
+            if v is None:
+                continue
+            # only keep basic types
+            if isinstance(v, (str, int, float, bool)):
+                info[k] = v
+            elif isinstance(v, (np.integer, np.floating)):
+                info[k] = float(v)
+        return df, info
     except Exception:
-        return None, None, None
+        return None, {}
 
-def safe_get(d, key, default=None):
+def safe_get(d: dict, key: str, default=None):
     try:
         v = d.get(key, default)
         return v if v is not None else default
@@ -77,35 +96,29 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     low = df["Low"]
     volume = df["Volume"]
 
-    # Trend
     df["SMA_20"] = ta.trend.sma_indicator(close, 20)
     df["SMA_50"] = ta.trend.sma_indicator(close, 50)
     df["SMA_200"] = ta.trend.sma_indicator(close, 200)
     df["EMA_12"] = ta.trend.ema_indicator(close, 12)
     df["EMA_26"] = ta.trend.ema_indicator(close, 26)
 
-    # Momentum
     df["RSI"] = ta.momentum.rsi(close, 14)
     df["Stoch_K"] = ta.momentum.stoch(high, low, close, 14)
     df["Stoch_D"] = ta.momentum.stoch_signal(high, low, close, 14)
 
-    # MACD
     df["MACD"] = ta.trend.macd_diff(close)
     df["MACD_signal"] = ta.trend.macd_signal(close)
     df["MACD_hist"] = ta.trend.macd_diff(close)
 
-    # Volatility
     df["BB_upper"] = ta.volatility.bollinger_hband(close)
     df["BB_mid"] = ta.volatility.bollinger_mavg(close)
     df["BB_lower"] = ta.volatility.bollinger_lband(close)
     df["ATR"] = ta.volatility.average_true_range(high, low, close, 14)
 
-    # Volume
     df["OBV"] = ta.volume.on_balance_volume(close, volume)
-
     return df
 
-def calc_risk(df: pd.DataFrame, market_df: pd.DataFrame | None = None) -> dict:
+def calc_risk(df: pd.DataFrame, market_df: Optional[pd.DataFrame] = None) -> dict:
     if df is None or len(df) < 30:
         return {}
 
@@ -113,29 +126,25 @@ def calc_risk(df: pd.DataFrame, market_df: pd.DataFrame | None = None) -> dict:
     if returns.empty:
         return {}
 
-    # Core
-    vol = returns.std() * np.sqrt(252) * 100
+    vol = float(returns.std() * np.sqrt(252) * 100)
     cum = (1 + returns).cumprod()
     running_max = cum.cummax()
     dd = (cum - running_max) / running_max
-    max_dd = dd.min() * 100
+    max_dd = float(dd.min() * 100)
 
-    # VaR & CVaR
-    var_95 = np.percentile(returns, 5) * 100
-    var_99 = np.percentile(returns, 1) * 100
-    cvar_95 = returns[returns <= np.percentile(returns, 5)].mean() * 100
+    var_95 = float(np.percentile(returns, 5) * 100)
+    var_99 = float(np.percentile(returns, 1) * 100)
+    cvar_95 = float(returns[returns <= np.percentile(returns, 5)].mean() * 100)
 
-    # Ratios
     rf_daily = 0.05 / 252
     excess = returns - rf_daily
-    sharpe = (excess.mean() / returns.std()) * np.sqrt(252) if returns.std() > 0 else 0
+    sharpe = float((excess.mean() / returns.std()) * np.sqrt(252)) if returns.std() > 0 else 0.0
 
     downside = returns[returns < 0]
-    sortino = (excess.mean() / downside.std()) * np.sqrt(252) if len(downside) > 0 and downside.std() > 0 else 0
+    sortino = float((excess.mean() / downside.std()) * np.sqrt(252)) if len(downside) > 0 and downside.std() > 0 else 0.0
 
-    calmar = (returns.mean() * 252 * 100) / abs(max_dd) if max_dd != 0 else 0
+    calmar = float((returns.mean() * 252 * 100) / abs(max_dd)) if max_dd != 0 else 0.0
 
-    # Beta / Alpha
     beta = alpha = None
     if market_df is not None and len(market_df) > 30:
         mret = market_df["Close"].pct_change().dropna()
@@ -143,20 +152,19 @@ def calc_risk(df: pd.DataFrame, market_df: pd.DataFrame | None = None) -> dict:
         if len(aligned) > 30:
             cov = aligned.iloc[:, 0].cov(aligned.iloc[:, 1])
             var_m = aligned.iloc[:, 1].var()
-            beta = cov / var_m if var_m > 0 else None
-            if beta is not None:
-                alpha = (returns.mean() - beta * mret.mean()) * 252 * 100
+            if var_m > 0:
+                beta = float(cov / var_m)
+                alpha = float((returns.mean() - beta * mret.mean()) * 252 * 100)
 
-    # Risk Score 0-100
-    score = 0
-    score += min(40, vol / 60 * 40)                    # vol
-    score += min(25, abs(max_dd) / 60 * 25)             # drawdown
-    score += min(20, abs(var_95) / 6 * 20)              # VaR
+    score = 0.0
+    score += min(40.0, vol / 60 * 40)
+    score += min(25.0, abs(max_dd) / 60 * 25)
+    score += min(20.0, abs(var_95) / 6 * 20)
     if beta is not None:
-        score += min(15, abs(beta - 1) * 15)
+        score += min(15.0, abs(beta - 1) * 15)
     else:
-        score += 7
-    risk_score = round(min(100, max(0, score)), 1)
+        score += 7.0
+    risk_score = round(min(100.0, max(0.0, score)), 1)
 
     return {
         "volatility": round(vol, 2),
@@ -170,15 +178,14 @@ def calc_risk(df: pd.DataFrame, market_df: pd.DataFrame | None = None) -> dict:
         "beta": round(beta, 2) if beta is not None else None,
         "alpha": round(alpha, 2) if alpha is not None else None,
         "risk_score": risk_score,
-        "avg_daily_ret": round(returns.mean() * 100, 3),
-        "positive_days": round((returns > 0).mean() * 100, 1),
-        "skew": round(returns.skew(), 2),
-        "kurtosis": round(returns.kurtosis(), 2),
+        "avg_daily_ret": round(float(returns.mean() * 100), 3),
+        "positive_days": round(float((returns > 0).mean() * 100), 1),
+        "skew": round(float(returns.skew()), 2),
+        "kurtosis": round(float(returns.kurtosis()), 2),
         "underwater": dd,
     }
 
-def technical_score(df: pd.DataFrame) -> tuple[int, list]:
-    """0-100 technical health score + signals"""
+def technical_score(df: pd.DataFrame) -> Tuple[int, List[str]]:
     signals = []
     score = 50
     if df is None or len(df) < 50:
@@ -187,17 +194,18 @@ def technical_score(df: pd.DataFrame) -> tuple[int, list]:
     last = df.iloc[-1]
     prev = df.iloc[-2]
 
-    # Trend
-    if last["SMA_20"] > last["SMA_50"] > last.get("SMA_200", last["SMA_50"]):
+    sma200 = last.get("SMA_200", last["SMA_50"])
+    if last["SMA_20"] > last["SMA_50"] > sma200:
         score += 15
         signals.append("✅ Tren naik kuat (SMA 20 > 50 > 200)")
     elif last["SMA_20"] < last["SMA_50"]:
         score -= 12
         signals.append("⚠️ Tren turun (SMA 20 < 50)")
 
-    # RSI
     rsi = last["RSI"]
-    if 40 <= rsi <= 60:
+    if pd.isna(rsi):
+        pass
+    elif 40 <= rsi <= 60:
         score += 8
         signals.append(f"RSI netral ({rsi:.1f})")
     elif rsi > 70:
@@ -207,40 +215,40 @@ def technical_score(df: pd.DataFrame) -> tuple[int, list]:
         score += 5
         signals.append(f"🟢 Oversold RSI {rsi:.1f} (potensi rebound)")
 
-    # MACD
-    if last["MACD"] > 0 and last["MACD"] > prev["MACD"]:
-        score += 8
-        signals.append("MACD positif & menguat")
-    elif last["MACD"] < 0:
-        score -= 6
-        signals.append("MACD negatif")
+    if not pd.isna(last["MACD"]):
+        if last["MACD"] > 0 and last["MACD"] > prev["MACD"]:
+            score += 8
+            signals.append("MACD positif & menguat")
+        elif last["MACD"] < 0:
+            score -= 6
+            signals.append("MACD negatif")
 
-    # Bollinger
-    if last["Close"] > last["BB_upper"]:
-        score -= 5
-        signals.append("Harga di atas Bollinger atas")
-    elif last["Close"] < last["BB_lower"]:
-        score += 5
-        signals.append("Harga di bawah Bollinger bawah")
+    if not pd.isna(last.get("BB_upper")):
+        if last["Close"] > last["BB_upper"]:
+            score -= 5
+            signals.append("Harga di atas Bollinger atas")
+        elif last["Close"] < last["BB_lower"]:
+            score += 5
+            signals.append("Harga di bawah Bollinger bawah")
 
-    # Stochastic
-    if last["Stoch_K"] < 20:
-        signals.append("Stochastic oversold")
-        score += 4
-    elif last["Stoch_K"] > 80:
-        signals.append("Stochastic overbought")
-        score -= 4
+    if not pd.isna(last.get("Stoch_K")):
+        if last["Stoch_K"] < 20:
+            signals.append("Stochastic oversold")
+            score += 4
+        elif last["Stoch_K"] > 80:
+            signals.append("Stochastic overbought")
+            score -= 4
 
     return max(0, min(100, score)), signals
 
-def fundamental_score(info: dict) -> tuple[int, list]:
+def fundamental_score(info: dict) -> Tuple[int, List[str]]:
     score = 50
     notes = []
     if not info:
         return 50, ["Data fundamental terbatas"]
 
     pe = safe_get(info, "trailingPE")
-    if pe:
+    if isinstance(pe, (int, float)):
         if 0 < pe < 15:
             score += 12
             notes.append(f"PE menarik ({pe:.1f})")
@@ -249,12 +257,12 @@ def fundamental_score(info: dict) -> tuple[int, list]:
             notes.append(f"PE tinggi ({pe:.1f})")
 
     peg = safe_get(info, "pegRatio")
-    if peg and 0 < peg < 1.2:
+    if isinstance(peg, (int, float)) and 0 < peg < 1.2:
         score += 8
         notes.append(f"PEG bagus ({peg:.2f})")
 
     roe = safe_get(info, "returnOnEquity")
-    if roe:
+    if isinstance(roe, (int, float)):
         if roe > 0.15:
             score += 10
             notes.append(f"ROE kuat ({roe*100:.1f}%)")
@@ -263,7 +271,7 @@ def fundamental_score(info: dict) -> tuple[int, list]:
             notes.append("ROE negatif")
 
     de = safe_get(info, "debtToEquity")
-    if de is not None:
+    if isinstance(de, (int, float)):
         if de < 50:
             score += 6
             notes.append("Debt/Equity rendah")
@@ -272,18 +280,17 @@ def fundamental_score(info: dict) -> tuple[int, list]:
             notes.append("Debt/Equity tinggi")
 
     margin = safe_get(info, "profitMargins")
-    if margin and margin > 0.15:
+    if isinstance(margin, (int, float)) and margin > 0.15:
         score += 6
         notes.append(f"Profit margin sehat ({margin*100:.1f}%)")
 
     return max(0, min(100, score)), notes
 
 def overall_score(tech: int, fund: int, risk_score: float) -> int:
-    # Higher risk_score = worse → invert
     risk_component = 100 - risk_score
-    return round(0.35 * tech + 0.30 * fund + 0.35 * risk_component)
+    return int(round(0.35 * tech + 0.30 * fund + 0.35 * risk_component))
 
-def risk_label(score: float) -> tuple[str, str]:
+def risk_label(score: float) -> Tuple[str, str]:
     if score < 30:
         return "RENDAH", "risk-low"
     if score < 60:
@@ -296,7 +303,7 @@ def generate_insight(ticker, info, risk, tech_score, tech_signals, fund_score, f
     price = safe_get(info, "currentPrice") or safe_get(info, "regularMarketPrice")
 
     lines.append(f"### 📌 Ringkasan {name} ({ticker})")
-    if price:
+    if isinstance(price, (int, float)):
         lines.append(f"Harga terakhir: **${price:,.2f}**")
 
     rlabel, rclass = risk_label(risk.get("risk_score", 50))
@@ -333,7 +340,6 @@ def plot_main_chart(df: pd.DataFrame, ticker: str):
         subplot_titles=("Harga + MA + Bollinger", "Volume", "MACD", "RSI + Stochastic")
     )
 
-    # Candlestick
     fig.add_trace(go.Candlestick(
         x=df.index, open=df["Open"], high=df["High"],
         low=df["Low"], close=df["Close"], name="Price",
@@ -356,12 +362,10 @@ def plot_main_chart(df: pd.DataFrame, ticker: str):
                                  line=dict(color="#94a3b8", width=1, dash="dot"),
                                  fill="tonexty", fillcolor="rgba(148,163,184,0.08)"), row=1, col=1)
 
-    # Volume
     colors = ["#ef4444" if c < o else "#22c55e" for c, o in zip(df["Close"], df["Open"])]
     fig.add_trace(go.Bar(x=df.index, y=df["Volume"], name="Volume",
                          marker_color=colors, opacity=0.7), row=2, col=1)
 
-    # MACD
     if "MACD" in df.columns:
         fig.add_trace(go.Scatter(x=df.index, y=df["MACD"], name="MACD",
                                  line=dict(color="#3b82f6", width=1.5)), row=3, col=1)
@@ -371,7 +375,6 @@ def plot_main_chart(df: pd.DataFrame, ticker: str):
         fig.add_trace(go.Bar(x=df.index, y=df["MACD_hist"], name="Hist",
                              marker_color=colors_macd, opacity=0.6), row=3, col=1)
 
-    # RSI + Stoch
     if "RSI" in df.columns:
         fig.add_trace(go.Scatter(x=df.index, y=df["RSI"], name="RSI",
                                  line=dict(color="#a855f7", width=1.5)), row=4, col=1)
@@ -470,15 +473,15 @@ if not analyze or not tickers:
 # ---- Fetch benchmark ----
 market_df = None
 if benchmark != "Tidak ada":
-    market_df, _, _ = fetch_data(benchmark, period)
+    market_df, _ = fetch_data(benchmark, period)
 
 # ---- Process each ticker ----
 results = {}
 progress = st.progress(0, text="Mengambil data...")
 
 for i, tk in enumerate(tickers):
-    progress.progress((i) / len(tickers), text=f"Memproses {tk}...")
-    df, info, _ = fetch_data(tk, period)
+    progress.progress(i / max(len(tickers), 1), text=f"Memproses {tk}...")
+    df, info = fetch_data(tk, period)
     if df is None or df.empty:
         st.warning(f"⚠️ Tidak ada data untuk **{tk}**")
         continue
@@ -497,7 +500,7 @@ progress.progress(1.0, text="Selesai!")
 progress.empty()
 
 if not results:
-    st.error("Tidak ada data valid. Coba ticker lain.")
+    st.error("Tidak ada data valid. Coba ticker lain atau periode lebih pendek.")
     st.stop()
 
 # ==================== MULTI MODE SUMMARY ====================
@@ -519,7 +522,6 @@ if len(results) > 1:
     cmp_df = pd.DataFrame(rows).sort_values("Overall", ascending=False)
     st.dataframe(cmp_df, use_container_width=True, hide_index=True)
 
-    # Correlation
     rets = {}
     for tk, r in results.items():
         rets[tk] = r["df"]["Close"].pct_change()
@@ -530,18 +532,16 @@ if len(results) > 1:
                            paper_bgcolor="rgba(0,0,0,0)")
     st.plotly_chart(fig_corr, use_container_width=True)
 
-# ==================== SINGLE / DETAIL TABS ====================
-selected = st.selectbox("Pilih ticker untuk detail", list(results.keys()),
-                        index=0) if len(results) > 1 else list(results.keys())[0]
+# ==================== DETAIL ====================
+selected = st.selectbox("Pilih ticker untuk detail", list(results.keys()), index=0) if len(results) > 1 else list(results.keys())[0]
 
 r = results[selected]
 df = r["df"]
 info = r["info"]
 risk = r["risk"]
 
-# Header metrics
-price = df["Close"].iloc[-1]
-prev = df["Close"].iloc[-2] if len(df) > 1 else price
+price = float(df["Close"].iloc[-1])
+prev = float(df["Close"].iloc[-2]) if len(df) > 1 else price
 chg = (price / prev - 1) * 100
 
 c1, c2, c3, c4, c5, c6 = st.columns(6)
@@ -552,16 +552,14 @@ c4.metric("Max DD", f"{risk.get('max_drawdown', 0)}%")
 c5.metric("Sharpe", f"{risk.get('sharpe', 0)}")
 c6.metric("Overall Score", f"{r['overall']}/100")
 
-# Risk banner
-label, cls = risk_label(risk.get("risk_score", 50))
-if risk.get("risk_score", 50) < 30:
-    st.success(f"✅ Tingkat Risiko **{label}** — cocok untuk profil konservatif (dengan catatan)")
-elif risk.get("risk_score", 50) < 60:
-    st.warning(f"⚠️ Tingkat Risiko **{label}** — perhatikan position sizing")
+rs = risk.get("risk_score", 50)
+if rs < 30:
+    st.success(f"✅ Tingkat Risiko **RENDAH** — cocok untuk profil lebih konservatif (dengan catatan)")
+elif rs < 60:
+    st.warning(f"⚠️ Tingkat Risiko **SEDANG** — perhatikan position sizing")
 else:
-    st.error(f"🚨 Tingkat Risiko **{label}** — volatil / spekulatif, size kecil")
+    st.error(f"🚨 Tingkat Risiko **TINGGI** — volatil / spekulatif, size kecil")
 
-# Tabs
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📊 Chart", "⚠️ Risiko Detail", "🧠 Insight AI",
     "🏦 Fundamental", "📋 Data & Export", "ℹ️ Info"
@@ -592,7 +590,7 @@ with tab2:
 
     col_a, col_b = st.columns(2)
     with col_a:
-        if "underwater" in risk:
+        if "underwater" in risk and risk["underwater"] is not None:
             st.plotly_chart(plot_underwater(risk["underwater"]), use_container_width=True)
     with col_b:
         rets = df["Close"].pct_change().dropna()
@@ -635,7 +633,8 @@ with tab4:
         f1, f2, f3 = st.columns(3)
         with f1:
             st.markdown("**Valuasi**")
-            st.write(f"Market Cap: {safe_get(info, 'marketCap', 'N/A'):,}" if isinstance(safe_get(info, 'marketCap'), (int, float)) else "Market Cap: N/A")
+            mc = safe_get(info, "marketCap")
+            st.write(f"Market Cap: {mc:,.0f}" if isinstance(mc, (int, float)) else "Market Cap: N/A")
             st.write(f"PE (Trailing): {safe_get(info, 'trailingPE', 'N/A')}")
             st.write(f"PE (Forward): {safe_get(info, 'forwardPE', 'N/A')}")
             st.write(f"PEG: {safe_get(info, 'pegRatio', 'N/A')}")
@@ -656,10 +655,9 @@ with tab4:
             st.write(f"Sektor: {safe_get(info, 'sector', 'N/A')}")
             st.write(f"Industri: {safe_get(info, 'industry', 'N/A')}")
 
-        # Distance from 52w
         high52 = safe_get(info, "fiftyTwoWeekHigh")
         low52 = safe_get(info, "fiftyTwoWeekLow")
-        if high52 and low52 and price:
+        if isinstance(high52, (int, float)) and isinstance(low52, (int, float)) and price:
             from_high = (price / high52 - 1) * 100
             from_low = (price / low52 - 1) * 100
             st.markdown(f"**Jarak dari 52w High:** {from_high:+.1f}%  |  **dari 52w Low:** {from_low:+.1f}%")
@@ -668,16 +666,8 @@ with tab5:
     st.subheader("Data Historis")
     show_cols = ["Open", "High", "Low", "Close", "Volume", "SMA_20", "SMA_50", "RSI", "MACD", "ATR"]
     show_cols = [c for c in show_cols if c in df.columns]
-    st.dataframe(
-        df[show_cols].tail(30).style.format({
-            "Open": "{:.2f}", "High": "{:.2f}", "Low": "{:.2f}", "Close": "{:.2f}",
-            "SMA_20": "{:.2f}", "SMA_50": "{:.2f}", "RSI": "{:.1f}",
-            "MACD": "{:.3f}", "ATR": "{:.2f}"
-        }),
-        use_container_width=True
-    )
+    st.dataframe(df[show_cols].tail(30), use_container_width=True)
 
-    # Export
     csv = df.to_csv().encode("utf-8")
     st.download_button(
         "⬇️ Download CSV", data=csv,
@@ -686,6 +676,9 @@ with tab5:
     )
 
 with tab6:
+    summary = safe_get(info, "longBusinessSummary", "Tidak tersedia")
+    if isinstance(summary, str) and len(summary) > 800:
+        summary = summary[:800] + "..."
     st.markdown(f"""
     **Ticker:** `{selected}`  
     **Nama:** {safe_get(info, 'longName', '-')}  
@@ -694,7 +687,7 @@ with tab6:
     **Website:** {safe_get(info, 'website', '-')}  
 
     **Ringkasan bisnis:**  
-    {safe_get(info, 'longBusinessSummary', 'Tidak tersedia')[:800]}...
+    {summary}
     """)
 
 st.markdown("---")
